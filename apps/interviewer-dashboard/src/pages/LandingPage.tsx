@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ShaderBackground } from '../components/ShaderBackground.js';
+import { CompatiblePlatforms } from '../components/CompatiblePlatforms.js';
 import {
   Shield,
   ShieldCheck,
@@ -381,27 +382,8 @@ export function LandingPage() {
       {/* ── 2. BLUSH PINK SECTION: TRUST STRIP & INTERACTIVE CAPABILITIES ── */}
       <section id="capabilities" style={{ background: 'var(--ref-pink)', padding: '56px 0 88px' }}>
         <div className="ref-container">
-          {/* Compatibility Strip */}
-          <div style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: '28px',
-            paddingBottom: '48px',
-            borderBottom: '1px solid rgba(17, 19, 21, 0.08)',
-            marginBottom: '64px',
-            color: '#4B5563',
-            fontSize: '0.84rem',
-            fontWeight: 600,
-          }}>
-            <span style={{ color: '#6B7280', fontWeight: 500 }}>Designed to run alongside:</span>
-            <span>Zoom Meetings</span>
-            <span>Google Meet</span>
-            <span>Microsoft Teams</span>
-            <span>Visual Studio Code</span>
-            <span>Windows 10 / 11</span>
-          </div>
+          {/* Platform Compatibility Logo Grid */}
+          <CompatiblePlatforms />
 
           {/* Section Heading */}
           <div style={{ maxWidth: '640px', marginBottom: '40px' }}>
