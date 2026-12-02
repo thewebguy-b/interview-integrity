@@ -117,6 +117,12 @@ export function formatAffinity(ca: ObservedValue<CaptureAffinity>): string {
   return `unrecognized(${ca.value.unrecognized_value})`;
 }
 
+export function isValidProcessName(name?: string): boolean {
+  if (!name) return false;
+  const trimmed = name.trim().toLowerCase();
+  return trimmed.length > 0 && trimmed !== 'unknown' && trimmed !== '.exe';
+}
+
 export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): ScanEvaluation {
   const flaggedHigh: string[] = [];
   const flaggedMedium: string[] = [];
@@ -129,14 +135,20 @@ export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): 
     const pid = obs.ownerProcessId.status === 'confirmed' ? obs.ownerProcessId.value : undefined;
     if (pid === agentPid) continue;
 
-    const procName =
-      obs.processName.status === 'confirmed' ? obs.processName.value.toLowerCase() : 'unknown';
+    const rawName = obs.processName.status === 'confirmed' ? obs.processName.value.toLowerCase() : '';
+    const procName = isValidProcessName(rawName) ? rawName : 'unknown';
 
     if (ALLOWLISTED_PROCESSES.has(procName)) continue;
 
     if (obs.captureAffinity.status === 'confirmed') {
       if (isNonNoneAffinity(obs.captureAffinity.value)) {
-        flaggedHigh.push(procName !== 'unknown' ? procName : obs.windowId);
+        const label =
+          procName !== 'unknown'
+            ? procName
+            : pid
+              ? `pid-${pid} [${obs.windowId}]`
+              : obs.windowId;
+        flaggedHigh.push(label);
         continue;
       }
     } else if (
@@ -249,7 +261,7 @@ export class ScannerManager {
         if (!matches || matches.length < 2) continue;
         const imageName = matches[0].replace(/^,?"?|"?$/g, '').toLowerCase();
         const pid = parseInt(matches[1].replace(/^,?"?|"?$/g, ''), 10);
-        if (imageName && !Number.isNaN(pid) && pid > 0) {
+        if (isValidProcessName(imageName) && !Number.isNaN(pid) && pid > 0) {
           map.set(pid, imageName);
         }
       }
@@ -278,18 +290,25 @@ export class ScannerManager {
         return { scan: null, degradedReason: reason };
       }
 
-      // Fallback to tasklist ONLY for unresolved processName values
+      // Fallback to tasklist ONLY for unresolved or invalid (e.g. ".exe") processName values
       const needsNameFallback = parsed.observations.some(
-        (o) => o.processName?.status !== 'confirmed' && o.ownerProcessId?.status === 'confirmed'
+        (o) =>
+          (o.processName?.status !== 'confirmed' || !isValidProcessName(o.processName.value)) &&
+          o.ownerProcessId?.status === 'confirmed'
       );
 
       if (needsNameFallback) {
         const nameMap = await this.fetchTasklistNameMap();
         for (const obs of parsed.observations) {
-          if (obs.processName?.status !== 'confirmed' && obs.ownerProcessId?.status === 'confirmed') {
+          if (
+            (obs.processName?.status !== 'confirmed' || !isValidProcessName(obs.processName.value)) &&
+            obs.ownerProcessId?.status === 'confirmed'
+          ) {
             const fallbackName = nameMap.get(obs.ownerProcessId.value);
             if (fallbackName) {
               obs.processName = { status: 'confirmed', value: fallbackName };
+            } else if (obs.processName?.status === 'confirmed' && !isValidProcessName(obs.processName.value)) {
+              obs.processName = { status: 'unknown' };
             }
           }
         }

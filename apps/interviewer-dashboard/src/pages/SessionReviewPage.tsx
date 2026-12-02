@@ -227,11 +227,27 @@ export function SessionReviewPage({ backendUrl = 'https://interview-integrity-ba
                           </td>
                           <td style={{ padding: '12px 18px', fontWeight: 600, fontSize: '0.84rem', color: '#111315' }}>{ev.eventType}</td>
                           <td style={{ padding: '12px 18px', fontSize: '0.82rem', color: '#4B5563' }}>
-                            {(ev.eventPayload as any)?.title ||
-                              (ev.eventPayload as any)?.description ||
-                              (Array.isArray((ev.eventPayload as any)?.suspicious_apps) && (ev.eventPayload as any).suspicious_apps.length > 0
-                                ? `Flagged: ${(ev.eventPayload as any).suspicious_apps.join(', ')}`
-                                : JSON.stringify(ev.eventPayload))}
+                            {(() => {
+                              const p = (ev.eventPayload as any) || {};
+                              if (p.reason && ev.eventType === 'scanner_degraded') {
+                                return `Detection unavailable: ${p.reason}`;
+                              }
+                              if (ev.eventType === 'session_started') {
+                                return 'Monitoring session started';
+                              }
+                              if (ev.eventType === 'agent_disconnected') {
+                                return `Agent disconnected (${p.reason || 'stopped'})`;
+                              }
+                              if (p.title) return p.title;
+                              if (p.description) return p.description;
+                              if (Array.isArray(p.suspicious_apps) && p.suspicious_apps.length > 0) {
+                                return `Flagged (capture-excluded): ${p.suspicious_apps.join(', ')}`;
+                              }
+                              if (typeof p.observation_count === 'number') {
+                                return `${p.observation_count} visible windows observed${p.unverified_count ? ` (${p.unverified_count} unverified)` : ''}`;
+                              }
+                              return JSON.stringify(p);
+                            })()}
                           </td>
                         </tr>
                       ))

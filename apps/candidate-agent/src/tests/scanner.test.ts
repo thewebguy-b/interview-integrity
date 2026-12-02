@@ -107,6 +107,18 @@ describe('evaluateScan rules', () => {
     assert.equal(res.severity, 'info');
     assert.equal(res.unverifiedCount, 1);
   });
+
+  it('replaces bare .exe processName with pid and windowId fallback', () => {
+    const scan = makeScan([
+      makeObs({
+        processName: { status: 'confirmed', value: '.exe' },
+        captureAffinity: { status: 'confirmed', value: 'exclude_from_capture' },
+      }),
+    ]);
+    const res = evaluateScan(scan, 12345);
+    assert.equal(res.severity, 'high');
+    assert.deepEqual(res.flaggedHigh, ['pid-99999 [hwnd-0x00001000]']);
+  });
 });
 
 describe('ScannerManager degraded & live fixture-app integration', () => {
