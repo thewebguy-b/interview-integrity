@@ -18,6 +18,8 @@ pub struct ScanResult {
     pub observations: Vec<WindowObservation>,
     pub scanner_errors: Vec<ScannerError>,
     pub capabilities: PlatformCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_window_id: Option<String>,
 }
 
 /// The OS platform the scanner is running on.
@@ -52,8 +54,17 @@ pub struct WindowObservation {
     pub window_id: String,
     /// Process name without path.
     pub process_name: ObservedValue<String>,
+    /// Window title text, if readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<ObservedValue<String>>,
     /// SHA-256 of the executable, if readable.
     pub executable_hash: ObservedValue<String>,
+    /// Full executable path, if readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<ObservedValue<String>>,
+    /// Whether OS Authenticode / code signature verification succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticode_verified: Option<ObservedValue<bool>>,
     /// Display affinity / capture exclusion state.
     pub capture_affinity: ObservedValue<CaptureAffinity>,
     /// Whether the window is configured as always-on-top.
@@ -197,7 +208,10 @@ mod tests {
         WindowObservation {
             window_id: id.to_string(),
             process_name: ObservedValue::Confirmed("test.exe".into()),
+            window_title: Some(ObservedValue::Confirmed("Test Window".into())),
             executable_hash: ObservedValue::Unsupported,
+            executable_path: None,
+            authenticode_verified: None,
             capture_affinity: ObservedValue::Confirmed(CaptureAffinity::None),
             always_on_top: ObservedValue::Confirmed(false),
             opacity: ObservedValue::Unknown,
@@ -222,6 +236,7 @@ mod tests {
                 owner_process_inspection: CapabilityStatus::Supported,
                 always_on_top_inspection: CapabilityStatus::Supported,
             },
+            foreground_window_id: None,
         }
     }
 

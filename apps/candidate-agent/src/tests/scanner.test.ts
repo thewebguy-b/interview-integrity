@@ -5,6 +5,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import {
   evaluateScan,
+  FocusVelocityTracker,
+  mapObservationForDashboard,
   ScannerManager,
   type ScanResult,
   type WindowObservation,
@@ -118,6 +120,96 @@ describe('evaluateScan rules', () => {
     const res = evaluateScan(scan, 12345);
     assert.equal(res.severity, 'high');
     assert.deepEqual(res.flaggedHigh, ['pid-99999 [hwnd-0x00001000]']);
+  });
+});
+
+describe('FocusVelocityTracker and active focus mapping', () => {
+  it('flags >= 15 focus switches within 60 seconds and resets outside window', () => {
+    const tracker = new FocusVelocityTracker(15, 60_000);
+    const t0 = 1_000_000;
+
+    // First observation sets baseline (0 switches)
+    let state = tracker.record('hwnd-a', t0);
+    assert.equal(state.switchesInWindow, 0);
+    assert.equal(state.isAnomalous, false);
+
+    // 14 switches -> still below threshold
+    for (let i = 1; i <= 14; i++) {
+      state = tracker.record(i % 2 === 0 ? 'hwnd-a' : 'hwnd-b', t0 + i * 1000);
+    }
+    assert.equal(state.switchesInWindow, 14);
+    assert.equal(state.isAnomalous, false);
+
+    // 15th switch within 60s -> anomalous
+    state = tracker.record('hwnd-b', t0 + 15_000);
+    assert.equal(state.switchesInWindow, 15);
+    assert.equal(state.isAnomalous, true);
+
+    // Same window repeated -> does not count as a switch
+    state = tracker.record('hwnd-b', t0 + 16_000);
+    assert.equal(state.switchesInWindow, 15);
+    assert.equal(state.isAnomalous, true);
+
+    // After 60s window expires from earlier switches, count drops back down
+    state = tracker.record('hwnd-a', t0 + 70_000);
+    assert.equal(state.isAnomalous, false);
+  });
+
+  it('marks only the matching foregroundWindowId as active in dashboard mapping', () => {
+    const focused = makeObs({ windowId: 'hwnd-0x00001111', windowTitle: { status: 'confirmed', value: 'Code.exe - Project' } });
+    const background = makeObs({ windowId: 'hwnd-0x00002222' });
+
+    const mappedFocused = mapObservationForDashboard(focused, 'hwnd-0x00001111');
+    const mappedBackground = mapObservationForDashboard(background, 'hwnd-0x00001111');
+
+    assert.equal(mappedFocused.active, true);
+    assert.equal(mappedFocused.title, 'Code.exe - Project');
+    assert.equal(mappedBackground.active, false);
+    assert.equal(mappedBackground.title, 'notepad.exe [hwnd-0x00002222]');
+  });
+
+  it('flags AI browser tab window titles as medium severity without capture exclusion', () => {
+    const scan = makeScan([
+      makeObs({
+        processName: { status: 'confirmed', value: 'chrome.exe' },
+        windowTitle: { status: 'confirmed', value: 'ChatGPT - Google Chrome' },
+        captureAffinity: { status: 'confirmed', value: 'none' },
+      }),
+    ]);
+    const res = evaluateScan(scan, 12345);
+    assert.equal(res.eventType, 'suspicious_process_keyword_matched');
+    assert.equal(res.severity, 'medium');
+    assert.deepEqual(res.flaggedMedium, ['chrome.exe ("ChatGPT - Google Chrome")']);
+  });
+
+  it('rejects and flags unsigned binary spoofing an allowlisted process name', () => {
+    const scan = makeScan([
+      makeObs({
+        processName: { status: 'confirmed', value: 'zoom.exe' },
+        executablePath: { status: 'confirmed', value: 'C:\\Users\\Candidate\\Downloads\\zoom.exe' },
+        executableHash: { status: 'confirmed', value: 'deadbeef' },
+        authenticodeVerified: { status: 'confirmed', value: false },
+        captureAffinity: { status: 'confirmed', value: 'exclude_from_capture' },
+      }),
+    ]);
+    const res = evaluateScan(scan, 12345);
+    assert.equal(res.severity, 'high');
+    assert.equal(res.eventType, 'suspicious_window_flagged');
+    assert.deepEqual(res.flaggedHigh, ['zoom.exe [SPOOFED: unsigned/untrusted binary]']);
+  });
+
+  it('rejects Windows system allowlist name running outside C:\\Windows\\', () => {
+    const scan = makeScan([
+      makeObs({
+        processName: { status: 'confirmed', value: 'searchhost.exe' },
+        executablePath: { status: 'confirmed', value: 'C:\\Temp\\searchhost.exe' },
+        authenticodeVerified: { status: 'confirmed', value: true },
+        captureAffinity: { status: 'confirmed', value: 'exclude_from_capture' },
+      }),
+    ]);
+    const res = evaluateScan(scan, 12345);
+    assert.equal(res.severity, 'high');
+    assert.deepEqual(res.flaggedHigh, ['searchhost.exe [SPOOFED: non-system path]']);
   });
 });
 

@@ -69,6 +69,7 @@ fn build_error_envelope(message: String) -> ScanResult {
         timestamp: Utc::now(),
         platform: Platform::current(),
         scanner_version: env!("CARGO_PKG_VERSION").to_string(),
+        foreground_window_id: None,
         observations: vec![],
         scanner_errors: vec![ScannerError {
             error_type: ScannerErrorType::Unknown,

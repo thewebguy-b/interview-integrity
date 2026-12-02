@@ -81,8 +81,13 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
       .map((o: any) => ({
         id: o.windowId,
         name: o.processName?.status === 'confirmed' ? o.processName.value : `(${o.processName?.status || 'unknown'})`,
-        title: o.processName?.status === 'confirmed' ? `${o.processName.value} [${o.windowId}]` : o.windowId,
-        active: false,
+        title:
+          o.windowTitle?.status === 'confirmed' && o.windowTitle.value?.trim()
+            ? o.windowTitle.value.trim()
+            : o.processName?.status === 'confirmed'
+              ? `${o.processName.value} [${o.windowId}]`
+              : o.windowId,
+        active: Boolean(rawScanResult?.foregroundWindowId && o.windowId === rawScanResult.foregroundWindowId),
         capture_affinity:
           o.captureAffinity?.status === 'confirmed'
             ? typeof o.captureAffinity.value === 'string'
@@ -100,6 +105,7 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
         e.eventType === 'scanner_degraded' ||
         e.eventType === 'suspicious_window_flagged' ||
         e.eventType === 'suspicious_process_keyword_matched' ||
+        e.eventType === 'focus_velocity_anomaly' ||
         e.eventType === 'window_metadata_observed' ||
         e.eventType === 'window_scan'
     );
@@ -123,6 +129,9 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
     if (payload.description) return payload.description;
     if (Array.isArray(payload.suspicious_apps) && payload.suspicious_apps.length > 0) {
       return `Flagged processes: ${payload.suspicious_apps.join(', ')}`;
+    }
+    if (typeof payload.focus_switches_60s === 'number' && payload.focus_switches_60s >= 15) {
+      return `Rapid focus switching: ${payload.focus_switches_60s} switches in 60s (Active: ${payload.active_window || 'Desktop'})`;
     }
     if (typeof payload.observation_count === 'number') {
       return `${payload.observation_count} visible windows observed${payload.unverified_count ? ` (${payload.unverified_count} unverified)` : ''}`;

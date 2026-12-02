@@ -1,6 +1,6 @@
 {
   "name": "candidate-agent",
-  "version": "0.1.0",
+  "version": "0.1.6",
   "description": "Interview Integrity Candidate Companion Agent",
   "author": "Interview Integrity Team",
   "private": true,

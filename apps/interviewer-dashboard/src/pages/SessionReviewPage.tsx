@@ -241,7 +241,12 @@ export function SessionReviewPage({ backendUrl = 'https://interview-integrity-ba
                               if (p.title) return p.title;
                               if (p.description) return p.description;
                               if (Array.isArray(p.suspicious_apps) && p.suspicious_apps.length > 0) {
-                                return `Flagged (capture-excluded): ${p.suspicious_apps.join(', ')}`;
+                                return ev.eventType === 'suspicious_process_keyword_matched'
+                                  ? `AI / keyword match: ${p.suspicious_apps.join(', ')}`
+                                  : `Flagged (capture-excluded): ${p.suspicious_apps.join(', ')}`;
+                              }
+                              if (ev.eventType === 'focus_velocity_anomaly') {
+                                return `Rapid focus switching: ${p.focus_switches_60s || 0} switches in 60s`;
                               }
                               if (typeof p.observation_count === 'number') {
                                 return `${p.observation_count} visible windows observed${p.unverified_count ? ` (${p.unverified_count} unverified)` : ''}`;

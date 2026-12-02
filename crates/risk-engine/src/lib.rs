@@ -306,7 +306,10 @@ mod tests {
         WindowObservation {
             window_id: id.to_string(),
             process_name: ObservedValue::Confirmed("test.exe".into()),
+            window_title: None,
             executable_hash: ObservedValue::Unsupported,
+            executable_path: None,
+            authenticode_verified: None,
             capture_affinity: ObservedValue::Confirmed(CaptureAffinity::None),
             always_on_top: ObservedValue::Confirmed(false),
             opacity: ObservedValue::Unknown,

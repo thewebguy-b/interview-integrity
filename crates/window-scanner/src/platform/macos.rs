@@ -53,6 +53,7 @@ pub fn scan_platform() -> Result<ScanResult> {
         observations,
         scanner_errors: errors,
         capabilities: macos_capabilities(),
+        foreground_window_id: None,
     })
 }
 
@@ -156,7 +157,10 @@ fn enumerate_windows_macos() -> (Vec<WindowObservation>, Vec<ScannerError>) {
                 Some(n) => ObservedValue::Confirmed(n),
                 None => ObservedValue::Unknown,
             },
+            window_title: None,
             executable_hash: ObservedValue::Unsupported, // Not computed in this scan
+            executable_path: None,
+            authenticode_verified: None,
             capture_affinity: ObservedValue::Unsupported,
             always_on_top,
             opacity: match alpha {

@@ -25,7 +25,10 @@ export type CapabilityStatus = 'supported' | 'unsupported' | 'requires_elevation
 export interface WindowObservation {
   windowId: string;
   processName: ObservedValue<string>;
+  windowTitle?: ObservedValue<string>;
   executableHash: ObservedValue<string>;
+  executablePath?: ObservedValue<string>;
+  authenticodeVerified?: ObservedValue<boolean>;
   captureAffinity: ObservedValue<CaptureAffinity>;
   alwaysOnTop: ObservedValue<boolean>;
   opacity: ObservedValue<number>;
@@ -58,15 +61,54 @@ export interface ScanResult {
   observations: WindowObservation[];
   scannerErrors: ScannerError[];
   capabilities: PlatformCapabilities;
+  foregroundWindowId?: string | null;
 }
 
 export interface ScanEvaluation {
-  eventType: 'suspicious_window_flagged' | 'suspicious_process_keyword_matched' | 'window_metadata_observed' | 'scanner_degraded';
+  eventType:
+    | 'suspicious_window_flagged'
+    | 'suspicious_process_keyword_matched'
+    | 'focus_velocity_anomaly'
+    | 'window_metadata_observed'
+    | 'scanner_degraded';
   severity: 'high' | 'medium' | 'info' | 'operational';
   flaggedHigh: string[];
   flaggedMedium: string[];
   unverifiedCount: number;
+  focusSwitches60s?: number;
   degradedReason?: string;
+}
+
+export class FocusVelocityTracker {
+  private lastForegroundId: string | null = null;
+  private switchTimestamps: number[] = [];
+  private readonly windowMs: number;
+  private readonly threshold: number;
+
+  constructor(threshold: number = 15, windowMs: number = 60_000) {
+    this.threshold = threshold;
+    this.windowMs = windowMs;
+  }
+
+  record(foregroundWindowId: string | null | undefined, nowMs: number = Date.now()): {
+    switchesInWindow: number;
+    isAnomalous: boolean;
+  } {
+    if (foregroundWindowId) {
+      if (this.lastForegroundId && this.lastForegroundId !== foregroundWindowId) {
+        this.switchTimestamps.push(nowMs);
+      }
+      this.lastForegroundId = foregroundWindowId;
+    }
+
+    const cutoff = nowMs - this.windowMs;
+    this.switchTimestamps = this.switchTimestamps.filter((ts) => ts >= cutoff);
+
+    return {
+      switchesInWindow: this.switchTimestamps.length,
+      isAnomalous: this.switchTimestamps.length >= this.threshold,
+    };
+  }
 }
 
 /**
@@ -104,6 +146,29 @@ const SECONDARY_KEYWORDS = [
   'teleprompter',
   'finalround',
   'pyoverlay',
+  'parakeet',
+];
+
+/**
+ * Window-title keywords for browser-based AI assistants and interview copilot tabs.
+ * Treated as medium-severity indicators (never overrides OS capture affinity).
+ */
+const AI_TITLE_KEYWORDS = [
+  'chatgpt',
+  'claude',
+  'perplexity',
+  'parakeet',
+  'interviewcoder',
+  'interview coder',
+  'cluely',
+  'finalround',
+  'final round',
+  'google gemini',
+  'microsoft copilot',
+  'github copilot',
+  'poe.com',
+  'blackbox ai',
+  'phind',
 ];
 
 export function isNonNoneAffinity(val: CaptureAffinity | undefined): boolean {
@@ -123,6 +188,39 @@ export function isValidProcessName(name?: string): boolean {
   return trimmed.length > 0 && trimmed !== 'unknown' && trimmed !== '.exe';
 }
 
+const WINDOWS_SYSTEM_ALLOWLIST = new Set<string>([
+  'lockapp.exe',
+  'logonui.exe',
+  'searchhost.exe',
+  'shellexperiencehost.exe',
+  'startmenuexperiencehost.exe',
+  'textinputhost.exe',
+]);
+
+export function verifyAllowlistEntry(
+  obs: WindowObservation,
+  procName: string
+): { allowed: boolean; spoofedReason?: string } {
+  if (!ALLOWLISTED_PROCESSES.has(procName)) {
+    return { allowed: false };
+  }
+
+  // Reject any allowlisted name whose Authenticode signature check explicitly fails.
+  if (obs.authenticodeVerified?.status === 'confirmed' && obs.authenticodeVerified.value === false) {
+    return { allowed: false, spoofedReason: 'unsigned/untrusted binary' };
+  }
+
+  // Windows system processes must live under C:\Windows\ (prevents renaming a cheat binary).
+  if (WINDOWS_SYSTEM_ALLOWLIST.has(procName) && obs.executablePath?.status === 'confirmed') {
+    const normalizedPath = obs.executablePath.value.trim().toLowerCase().replace(/\//g, '\\');
+    if (!normalizedPath.startsWith('c:\\windows\\')) {
+      return { allowed: false, spoofedReason: 'non-system path' };
+    }
+  }
+
+  return { allowed: true };
+}
+
 export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): ScanEvaluation {
   const flaggedHigh: string[] = [];
   const flaggedMedium: string[] = [];
@@ -138,7 +236,13 @@ export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): 
     const rawName = obs.processName.status === 'confirmed' ? obs.processName.value.toLowerCase() : '';
     const procName = isValidProcessName(rawName) ? rawName : 'unknown';
 
-    if (ALLOWLISTED_PROCESSES.has(procName)) continue;
+    const allowlistCheck = verifyAllowlistEntry(obs, procName);
+    if (allowlistCheck.allowed) continue;
+
+    if (allowlistCheck.spoofedReason) {
+      flaggedHigh.push(`${procName} [SPOOFED: ${allowlistCheck.spoofedReason}]`);
+      continue;
+    }
 
     if (obs.captureAffinity.status === 'confirmed') {
       if (isNonNoneAffinity(obs.captureAffinity.value)) {
@@ -158,9 +262,17 @@ export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): 
       unverifiedCount += 1;
     }
 
-    // Never flag on alwaysOnTop alone. Secondary keyword check is medium at most.
+    // Never flag on alwaysOnTop alone. Secondary keyword / AI title check is medium at most.
     if (procName !== 'unknown' && SECONDARY_KEYWORDS.some((kw) => procName.includes(kw))) {
       flaggedMedium.push(procName);
+    } else if (obs.windowTitle?.status === 'confirmed') {
+      const cleanTitle = obs.windowTitle.value.trim();
+      const titleLower = cleanTitle.toLowerCase();
+      if (cleanTitle.length > 0 && AI_TITLE_KEYWORDS.some((kw) => titleLower.includes(kw))) {
+        const snippet = cleanTitle.length > 60 ? `${cleanTitle.slice(0, 57)}...` : cleanTitle;
+        const procLabel = procName !== 'unknown' ? procName : pid ? `pid-${pid}` : obs.windowId;
+        flaggedMedium.push(`${procLabel} ("${snippet}")`);
+      }
     }
   }
 
@@ -193,25 +305,33 @@ export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): 
   };
 }
 
-export function mapObservationForDashboard(obs: WindowObservation) {
+export function mapObservationForDashboard(obs: WindowObservation, foregroundWindowId?: string | null) {
   const procName =
     obs.processName.status === 'confirmed' ? obs.processName.value : `(${obs.processName.status})`;
   const pid = obs.ownerProcessId.status === 'confirmed' ? obs.ownerProcessId.value : 0;
   const isVisible = obs.isVisible.status === 'confirmed' ? obs.isVisible.value : false;
   const topmost = obs.alwaysOnTop.status === 'confirmed' ? obs.alwaysOnTop.value : false;
   const affinity = formatAffinity(obs.captureAffinity);
+  const active = Boolean(foregroundWindowId && obs.windowId === foregroundWindowId);
+  const title =
+    obs.windowTitle?.status === 'confirmed' && obs.windowTitle.value.trim().length > 0
+      ? obs.windowTitle.value.trim()
+      : `${procName} [${obs.windowId}]`;
 
   return {
     id: obs.windowId,
     pid,
     name: procName,
-    title: `${procName} [${obs.windowId}]`,
-    active: false,
+    title,
+    active,
     is_visible: isVisible,
     topmost,
     capture_affinity: affinity,
     affinity_status: obs.captureAffinity.status,
-    allowlisted: obs.processName.status === 'confirmed' && ALLOWLISTED_PROCESSES.has(obs.processName.value.toLowerCase()),
+    allowlisted: verifyAllowlistEntry(
+      obs,
+      obs.processName.status === 'confirmed' ? obs.processName.value.toLowerCase() : 'unknown'
+    ).allowed,
   };
 }
 
@@ -224,6 +344,7 @@ export class ScannerManager {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private isScanning: boolean = false;
   private sequenceNumber: number = 0;
+  private focusTracker: FocusVelocityTracker = new FocusVelocityTracker();
 
   constructor(backendUrl: string = 'http://localhost:3000', binaryPathOverride?: string) {
     this.backendUrl = backendUrl;
@@ -415,10 +536,23 @@ export class ScannerManager {
     if (!this.sessionToken || !this.sessionId) return;
 
     this.sequenceNumber += 1;
-    const evaluation = evaluateScan(scan);
+    let evaluation = evaluateScan(scan);
+    const focusStats = this.focusTracker.record(scan.foregroundWindowId);
+
+    if (evaluation.severity === 'info' && focusStats.isAnomalous) {
+      evaluation = {
+        ...evaluation,
+        eventType: 'focus_velocity_anomaly',
+        severity: 'medium',
+        focusSwitches60s: focusStats.switchesInWindow,
+      };
+    }
+
     const visibleMapped = scan.observations
       .filter((o) => o.isVisible.status === 'confirmed' && o.isVisible.value === true)
-      .map(mapObservationForDashboard);
+      .map((o) => mapObservationForDashboard(o, scan.foregroundWindowId));
+
+    const activeWin = visibleMapped.find((w) => w.active);
 
     const body = {
       sessionId: this.sessionId,
@@ -431,6 +565,8 @@ export class ScannerManager {
             observation_count: visibleMapped.length,
             total_window_count: scan.observations.length,
             platform: scan.platform,
+            active_window: activeWin?.name || 'Desktop',
+            focus_switches_60s: focusStats.switchesInWindow,
             is_suspicious: evaluation.severity === 'high' || evaluation.severity === 'medium',
             suspicious_apps:
               evaluation.flaggedHigh.length > 0 ? evaluation.flaggedHigh : evaluation.flaggedMedium,

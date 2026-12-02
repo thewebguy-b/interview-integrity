@@ -32,5 +32,6 @@ pub fn scan_platform() -> Result<ScanResult> {
             owner_process_inspection: CapabilityStatus::Unsupported,
             always_on_top_inspection: CapabilityStatus::Unsupported,
         },
+        foreground_window_id: None,
     })
 }
