@@ -63,11 +63,48 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
     }
   };
 
-  // Extract latest window scan observation
+  // Extract latest window scan observation (supports typed ScanResult and mapped windows)
   const latestScanEvent = [...liveEvents]
     .reverse()
-    .find((e) => e.eventType === 'window_scan' || (e.eventPayload as any)?.windows);
-  const currentWindows: any[] = (latestScanEvent?.eventPayload as any)?.windows || [];
+    .find(
+      (e) =>
+        e.eventType === 'window_scan' ||
+        (e.eventPayload as any)?.scanResult ||
+        (e.eventPayload as any)?.windows
+    );
+
+  const rawScanResult = (latestScanEvent?.eventPayload as any)?.scanResult;
+  const currentWindows: any[] =
+    (latestScanEvent?.eventPayload as any)?.windows ||
+    (rawScanResult?.observations || [])
+      .filter((o: any) => o.isVisible?.status === 'confirmed' && o.isVisible?.value === true)
+      .map((o: any) => ({
+        id: o.windowId,
+        name: o.processName?.status === 'confirmed' ? o.processName.value : `(${o.processName?.status || 'unknown'})`,
+        title: o.processName?.status === 'confirmed' ? `${o.processName.value} [${o.windowId}]` : o.windowId,
+        active: false,
+        capture_affinity:
+          o.captureAffinity?.status === 'confirmed'
+            ? typeof o.captureAffinity.value === 'string'
+              ? o.captureAffinity.value
+              : `unrecognized(${o.captureAffinity.value?.unrecognized_value})`
+            : o.captureAffinity?.status || 'unknown',
+        topmost: o.alwaysOnTop?.status === 'confirmed' ? Boolean(o.alwaysOnTop.value) : false,
+      }));
+
+  // Determine scanner health from latest telemetry event
+  const latestTelemetryEvent = [...liveEvents]
+    .reverse()
+    .find(
+      (e) =>
+        e.eventType === 'scanner_degraded' ||
+        e.eventType === 'suspicious_window_flagged' ||
+        e.eventType === 'suspicious_process_keyword_matched' ||
+        e.eventType === 'window_metadata_observed' ||
+        e.eventType === 'window_scan'
+    );
+  const isScannerDegraded = latestTelemetryEvent?.eventType === 'scanner_degraded';
+  const unverifiedCount: number = (latestScanEvent?.eventPayload as any)?.unverified_count || 0;
 
   // Filter events
   const filteredEvents = liveEvents.filter((ev) => {
@@ -81,13 +118,14 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
 
   const formatEventSummary = (payload: any) => {
     if (!payload) return 'Telemetry event recorded';
+    if (payload.reason) return `Detection unavailable: ${payload.reason}`;
     if (payload.title) return payload.title;
     if (payload.description) return payload.description;
     if (Array.isArray(payload.suspicious_apps) && payload.suspicious_apps.length > 0) {
       return `Flagged processes: ${payload.suspicious_apps.join(', ')}`;
     }
     if (typeof payload.observation_count === 'number') {
-      return `${payload.observation_count} active windows observed • Active: ${payload.active_window || 'Desktop'}`;
+      return `${payload.observation_count} visible windows observed${payload.unverified_count ? ` (${payload.unverified_count} unverified)` : ''}`;
     }
     return JSON.stringify(payload);
   };
@@ -219,7 +257,27 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
                 Integrity Risk Assessment
               </h2>
 
-              {hasHighRisk ? (
+              {isScannerDegraded ? (
+                <div style={{
+                  background: '#FEF3C7',
+                  border: '1px solid #FDE68A',
+                  borderRadius: '14px',
+                  padding: '18px',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '14px',
+                  marginBottom: '18px',
+                }}>
+                  <AlertOctagon size={28} color="#B45309" style={{ flexShrink: 0 }} />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '1.05rem', color: '#B45309' }}>Detection unavailable</div>
+                    <div style={{ fontSize: '0.86rem', color: '#92400E', marginTop: '4px', lineHeight: 1.45 }}>
+                      {(latestTelemetryEvent?.eventPayload as any)?.reason ||
+                        'Native window-scanner reported an operational error. Risk status cannot be verified.'}
+                    </div>
+                  </div>
+                </div>
+              ) : hasHighRisk ? (
                 <div style={{
                   background: '#FFF1F2',
                   border: '1px solid #FECDD3',
@@ -254,6 +312,25 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
                     <div style={{ fontWeight: 700, fontSize: '1.05rem', color: '#B45309' }}>Moderate Signals</div>
                     <div style={{ fontSize: '0.86rem', color: '#92400E', marginTop: '4px', lineHeight: 1.45 }}>
                       Anomalous window attributes observed during interview.
+                    </div>
+                  </div>
+                </div>
+              ) : unverifiedCount > 0 ? (
+                <div style={{
+                  background: '#F5F5F4',
+                  border: '1px solid #D6D3D1',
+                  borderRadius: '14px',
+                  padding: '18px',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '14px',
+                  marginBottom: '18px',
+                }}>
+                  <AlertTriangle size={28} color="#57534E" style={{ flexShrink: 0 }} />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '1.05rem', color: '#44403C' }}>Unverified ({unverifiedCount} Protected)</div>
+                    <div style={{ fontSize: '0.86rem', color: '#57534E', marginTop: '4px', lineHeight: 1.45 }}>
+                      Some visible windows returned PermissionDenied or Unknown for display affinity and could not be verified.
                     </div>
                   </div>
                 </div>

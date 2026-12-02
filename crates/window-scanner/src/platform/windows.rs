@@ -9,25 +9,19 @@
 /// - `OpenProcess` + `GetModuleFileNameExW` — gets exe path.
 /// - `GetWindowDisplayAffinity` — reads WDA_* constant for capture exclusion.
 ///
-/// # CRITICAL LIMITATION: GetWindowDisplayAffinity cross-process restriction
+/// # Cross-process GetWindowDisplayAffinity behavior
 ///
-/// Per MSDN documentation:
-///   "This function only works when the caller is the process that created the window."
+/// On Windows 10/11, `GetWindowDisplayAffinity` supports querying windows from any
+/// process at the same or lower privilege/integrity level (it returns `TRUE` and the
+/// window's actual `WDA_*` value, including `WDA_EXCLUDEFROMCAPTURE` = `0x11`).
 ///
-/// Consequence: When this scanner calls GetWindowDisplayAffinity on a window owned by
-/// ANOTHER process (e.g. Zoom, Chrome, a notes application), the API returns WDA_NONE
-/// (0x0) regardless of the actual affinity setting.
+/// When querying an elevated, system, or UIPI-protected process, `GetWindowDisplayAffinity`
+/// returns `FALSE` (`0`):
+/// - `GetLastError() == 5` (`ERROR_ACCESS_DENIED`) -> `ObservedValue::PermissionDenied`
+/// - Any other `FALSE` return -> `ObservedValue::Unknown`
 ///
-/// This is an OS security boundary intentionally designed to prevent one process from
-/// inspecting another's window properties. It CANNOT be bypassed without elevated
-/// OS privileges or process injection (which this scanner does NOT do).
-///
-/// Therefore:
-/// - A result of WDA_NONE for a foreign window does NOT mean the window is capturable.
-/// - A result of WDA_EXCLUDE_FROM_CAPTURE is only reliable for windows this process owns.
-/// - The capability is reported as `requires_elevation` to signal this restriction.
-///
-/// See docs/platform-limitations.md for the full analysis.
+/// A `FALSE` return is NEVER mapped to `CaptureAffinity::None`.
+/// See docs/PLATFORM_LIMITATIONS.md for the full analysis.
 
 use anyhow::Result;
 use chrono::Utc;
@@ -63,7 +57,7 @@ pub fn scan_platform() -> Result<ScanResult> {
 
 fn windows_capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
-        capture_affinity_inspection: CapabilityStatus::RequiresElevation,
+        capture_affinity_inspection: CapabilityStatus::Supported,
         executable_hash_reading: CapabilityStatus::RequiresElevation,
         opacity_inspection: CapabilityStatus::Unsupported,
         owner_process_inspection: CapabilityStatus::Supported,
@@ -225,11 +219,11 @@ fn query_exe_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Reads WDA_* for this window.
+/// Reads WDA_* for this window via `GetWindowDisplayAffinity`.
 ///
-/// IMPORTANT: For windows owned by another process, this will return WDA_NONE
-/// due to the OS cross-process restriction. The returned value is still reported
-/// but should be interpreted with the `requires_elevation` capability flag in mind.
+/// Cross-process queries are supported from any process at the same or lower
+/// privilege level. A `FALSE` return is mapped to `PermissionDenied` (for
+/// `ERROR_ACCESS_DENIED`) or `Unknown`, never `CaptureAffinity::None`.
 #[cfg(target_os = "windows")]
 fn read_capture_affinity(hwnd: winapi::shared::windef::HWND) -> ObservedValue<CaptureAffinity> {
     // GetWindowDisplayAffinity is in user32.dll; declare it manually for winapi crate.
@@ -288,8 +282,8 @@ mod tests {
         let result = scan_platform().expect("scan");
         assert_eq!(
             result.capabilities.capture_affinity_inspection,
-            CapabilityStatus::RequiresElevation,
-            "Must report RequiresElevation to signal cross-process limitation"
+            CapabilityStatus::Supported,
+            "Cross-process GetWindowDisplayAffinity is supported at same/lower privilege"
         );
     }
 

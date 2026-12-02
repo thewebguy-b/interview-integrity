@@ -21,6 +21,8 @@ use thiserror::Error;
 pub enum RiskCategory {
     /// No suspicious signals detected or all signals are allowlisted.
     Clear,
+    /// Display affinity could not be verified (e.g. PermissionDenied / Unknown).
+    Unverified,
     /// Low-priority signal; may warrant logging but not immediate action.
     Low,
     /// Medium-priority signal; warrants interviewer attention.
@@ -174,6 +176,29 @@ pub fn evaluate_observation(
                 evaluated_at: Utc::now(),
             }
         }
+    } else if matches!(
+        observation.capture_affinity,
+        ObservedValue::PermissionDenied | ObservedValue::Unknown
+    ) {
+        // Rule R000: Unverified — capture affinity could not be read (e.g. elevated/protected process).
+        RuleResult {
+            window_id: observation.window_id.clone(),
+            process_name: process_name.clone(),
+            category: RiskCategory::Unverified,
+            rule_id: "R000".into(),
+            evidence: vec![],
+            explanation: format!(
+                "Capture affinity for '{}' could not be verified (OS returned access denied or unknown). \
+                 Elevated or protected processes cannot be inspected from a standard user process.",
+                process_name
+            ),
+            limitations: vec![
+                "Cross-process GetWindowDisplayAffinity returns FALSE (PermissionDenied/Unknown) for elevated or UIPI-protected windows.".into(),
+                "Unverified windows are not reported as Clear.".into(),
+            ],
+            allowlist_matched,
+            evaluated_at: Utc::now(),
+        }
     } else {
         // Rule R000: No significant signals.
         RuleResult {
@@ -183,14 +208,11 @@ pub fn evaluate_observation(
             rule_id: "R000".into(),
             evidence: vec![],
             explanation: format!(
-                "No capture-exclusion signals detected for '{}'. Note: the absence of a \
-                 signal does not guarantee the window is not excluded from capture — the \
-                 scanner cannot inspect all window properties across all processes.",
+                "No capture-exclusion signals detected for '{}'.",
                 process_name
             ),
             limitations: vec![
-                "Cross-process capture affinity inspection is not supported by the OS API.".into(),
-                "Windows owned by other processes may have undisclosed properties.".into(),
+                "Windows owned by elevated or protected processes report PermissionDenied/Unknown instead of Clear.".into(),
             ],
             allowlist_matched,
             evaluated_at: Utc::now(),
@@ -260,15 +282,13 @@ fn is_allowlisted(obs: &WindowObservation, allowlist: &[AllowlistEntry]) -> bool
 
 fn capture_affinity_limitations() -> Vec<String> {
     vec![
-        "GetWindowDisplayAffinity (Windows) can only read properties of windows owned by this process. \
-         Cross-process inspection is not permitted by the OS API."
+        "Cross-process GetWindowDisplayAffinity is supported on Windows 10/11 from any process \
+         at the same or lower privilege level; elevated or UIPI-protected windows return FALSE \
+         (permission_denied or unknown), which is treated as unverified rather than clear."
             .into(),
         "On macOS, kCGWindowSharingState does not confirm capture-exclusion API usage.".into(),
         "A capture-exclusion property may be set by legitimate software (password managers, \
          security tools, DRM-protected content)."
-            .into(),
-        "The absence of a detected signal does not guarantee the window is not excluded \
-         from capture in the actual screen-sharing session."
             .into(),
     ]
 }
@@ -337,25 +357,26 @@ mod tests {
     }
 
     #[test]
-    fn test_r000_permission_denied_is_clear_not_suspicious() {
-        // A PermissionDenied on capture_affinity MUST NOT trigger a risk rule.
+    fn test_r000_permission_denied_is_unverified_not_clear() {
+        // A PermissionDenied on capture_affinity MUST be treated as Unverified, not Clear.
         let obs = WindowObservation {
             capture_affinity: ObservedValue::PermissionDenied,
             ..base_obs("hwnd-3")
         };
         let result = evaluate_observation(&obs, &[]);
         assert_eq!(result.rule_id, "R000");
-        assert_eq!(result.category, RiskCategory::Clear);
+        assert_eq!(result.category, RiskCategory::Unverified);
     }
 
     #[test]
-    fn test_r000_unknown_capture_affinity_is_clear() {
+    fn test_r000_unknown_capture_affinity_is_unverified() {
         let obs = WindowObservation {
             capture_affinity: ObservedValue::Unknown,
             ..base_obs("hwnd-4")
         };
         let result = evaluate_observation(&obs, &[]);
         assert_eq!(result.rule_id, "R000", "Unknown values must not trigger risk rules");
+        assert_eq!(result.category, RiskCategory::Unverified);
     }
 
     // ── R001: Allowlisted ────────────────────────────────────────────────────

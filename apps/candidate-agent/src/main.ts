@@ -71,10 +71,18 @@ ipcMain.handle('monitoring:start', async (_event, { sessionId, sessionToken, bac
   scanner.setSession(sessionId, sessionToken);
   scanner.start(
     (scan) => {
+      const visibleObs = scan.observations.filter(
+        (o) => o.isVisible.status === 'confirmed' && o.isVisible.value === true
+      );
+      const firstProc = visibleObs.find((o) => o.processName.status === 'confirmed');
+      const activeLabel =
+        firstProc && firstProc.processName.status === 'confirmed'
+          ? firstProc.processName.value
+          : 'Desktop';
       mainWindow?.webContents.send('scanner:observation', {
         timestamp: scan.timestamp,
-        count: scan.observations.length,
-        active: scan.observations.find((o) => o.is_active)?.window_title || 'Desktop',
+        count: visibleObs.length,
+        active: activeLabel,
       });
     },
     (err) => {

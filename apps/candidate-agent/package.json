@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "tsc && electron dist/main.js",
     "build": "tsc",
+    "test": "tsc && node --test dist/tests/*.test.js",
     "dist": "tsc && electron-builder --win portable",
     "start": "electron dist/main.js"
   },
@@ -21,6 +22,12 @@
     "files": [
       "dist/**/*",
       "src/renderer/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../../target/release/window-scanner.exe",
+        "to": "bin/window-scanner.exe"
+      }
     ],
     "win": {
       "target": "portable",

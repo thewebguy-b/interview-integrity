@@ -1,42 +1,206 @@
-import { execFile } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs';
 
 const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
+
+export type ObservedStatus = 'confirmed' | 'unsupported' | 'permission_denied' | 'unknown';
+
+export type ObservedValue<T> =
+  | { status: 'confirmed'; value: T }
+  | { status: 'unsupported' }
+  | { status: 'permission_denied' }
+  | { status: 'unknown' };
+
+export type CaptureAffinity =
+  | 'none'
+  | 'monitor_only'
+  | 'exclude_from_capture'
+  | { unrecognized_value: number };
+
+export type CapabilityStatus = 'supported' | 'unsupported' | 'requires_elevation' | 'unknown';
 
 export interface WindowObservation {
-  window_id: string;
-  process_id: number;
-  process_name?: string;
-  window_title?: string;
-  is_active: boolean;
-  is_visible: boolean;
-  bounds?: { x: number; y: number; width: number; height: number };
-  capture_affinity: {
-    status: 'confirmed' | 'unsupported' | 'permission_denied' | 'unknown';
-    value?: 'none' | 'monitor' | 'exclude';
-  };
-  has_topmost: {
-    status: 'confirmed' | 'unsupported' | 'permission_denied' | 'unknown';
-    value?: boolean;
-  };
+  windowId: string;
+  processName: ObservedValue<string>;
+  executableHash: ObservedValue<string>;
+  captureAffinity: ObservedValue<CaptureAffinity>;
+  alwaysOnTop: ObservedValue<boolean>;
+  opacity: ObservedValue<number>;
+  ownerProcessId: ObservedValue<number>;
+  isVisible: ObservedValue<boolean>;
+  sourceApi: string;
+}
+
+export interface ScannerError {
+  errorType: string;
+  message: string;
+  windowId?: string | null;
+  apiCall?: string | null;
+  osErrorCode?: number | null;
+}
+
+export interface PlatformCapabilities {
+  captureAffinityInspection: CapabilityStatus;
+  executableHashReading: CapabilityStatus;
+  opacityInspection: CapabilityStatus;
+  ownerProcessInspection: CapabilityStatus;
+  alwaysOnTopInspection: CapabilityStatus;
 }
 
 export interface ScanResult {
-  schema_version: number;
+  schemaVersion: number;
   timestamp: string;
   platform: string;
-  scanner_version: string;
-  capabilities: {
-    can_detect_capture_affinity: boolean;
-    can_detect_topmost: boolean;
-    can_read_process_names: boolean;
-    can_read_window_titles: boolean;
-    known_limitations: string[];
-  };
+  scannerVersion: string;
   observations: WindowObservation[];
-  scanner_errors: string[];
+  scannerErrors: ScannerError[];
+  capabilities: PlatformCapabilities;
+}
+
+export interface ScanEvaluation {
+  eventType: 'suspicious_window_flagged' | 'suspicious_process_keyword_matched' | 'window_metadata_observed' | 'scanner_degraded';
+  severity: 'high' | 'medium' | 'info' | 'operational';
+  flaggedHigh: string[];
+  flaggedMedium: string[];
+  unverifiedCount: number;
+  degradedReason?: string;
+}
+
+/**
+ * Documented allowlist of legitimate Windows system, security, password-manager,
+ * and meeting applications that may set WDA_EXCLUDEFROMCAPTURE or WDA_MONITOR.
+ */
+export const ALLOWLISTED_PROCESSES = new Set<string>([
+  'interview-integrity-agent.exe',
+  'electron.exe',
+  'window-scanner.exe',
+  'zoom.exe',
+  'teams.exe',
+  'ms-teams.exe',
+  '1password.exe',
+  'bitwarden.exe',
+  'keepassxc.exe',
+  'keepass.exe',
+  'lastpass.exe',
+  'dashlane.exe',
+  'lockapp.exe',
+  'logonui.exe',
+  'searchhost.exe',
+  'shellexperiencehost.exe',
+  'startmenuexperiencehost.exe',
+  'textinputhost.exe',
+]);
+
+/**
+ * Secondary heuristic keywords (medium severity at most; never overrides measured OS affinity).
+ */
+const SECONDARY_KEYWORDS = [
+  'interviewcoder',
+  'cluely',
+  'ghostly',
+  'teleprompter',
+  'finalround',
+  'pyoverlay',
+];
+
+export function isNonNoneAffinity(val: CaptureAffinity | undefined): boolean {
+  if (val === undefined || val === 'none') return false;
+  return true;
+}
+
+export function formatAffinity(ca: ObservedValue<CaptureAffinity>): string {
+  if (ca.status !== 'confirmed') return ca.status;
+  if (typeof ca.value === 'string') return ca.value;
+  return `unrecognized(${ca.value.unrecognized_value})`;
+}
+
+export function evaluateScan(scan: ScanResult, agentPid: number = process.pid): ScanEvaluation {
+  const flaggedHigh: string[] = [];
+  const flaggedMedium: string[] = [];
+  let unverifiedCount = 0;
+
+  for (const obs of scan.observations) {
+    const isVisible = obs.isVisible.status === 'confirmed' && obs.isVisible.value === true;
+    if (!isVisible) continue;
+
+    const pid = obs.ownerProcessId.status === 'confirmed' ? obs.ownerProcessId.value : undefined;
+    if (pid === agentPid) continue;
+
+    const procName =
+      obs.processName.status === 'confirmed' ? obs.processName.value.toLowerCase() : 'unknown';
+
+    if (ALLOWLISTED_PROCESSES.has(procName)) continue;
+
+    if (obs.captureAffinity.status === 'confirmed') {
+      if (isNonNoneAffinity(obs.captureAffinity.value)) {
+        flaggedHigh.push(procName !== 'unknown' ? procName : obs.windowId);
+        continue;
+      }
+    } else if (
+      obs.captureAffinity.status === 'permission_denied' ||
+      obs.captureAffinity.status === 'unknown'
+    ) {
+      unverifiedCount += 1;
+    }
+
+    // Never flag on alwaysOnTop alone. Secondary keyword check is medium at most.
+    if (procName !== 'unknown' && SECONDARY_KEYWORDS.some((kw) => procName.includes(kw))) {
+      flaggedMedium.push(procName);
+    }
+  }
+
+  if (flaggedHigh.length > 0) {
+    return {
+      eventType: 'suspicious_window_flagged',
+      severity: 'high',
+      flaggedHigh: Array.from(new Set(flaggedHigh)),
+      flaggedMedium: Array.from(new Set(flaggedMedium)),
+      unverifiedCount,
+    };
+  }
+
+  if (flaggedMedium.length > 0) {
+    return {
+      eventType: 'suspicious_process_keyword_matched',
+      severity: 'medium',
+      flaggedHigh: [],
+      flaggedMedium: Array.from(new Set(flaggedMedium)),
+      unverifiedCount,
+    };
+  }
+
+  return {
+    eventType: 'window_metadata_observed',
+    severity: 'info',
+    flaggedHigh: [],
+    flaggedMedium: [],
+    unverifiedCount,
+  };
+}
+
+export function mapObservationForDashboard(obs: WindowObservation) {
+  const procName =
+    obs.processName.status === 'confirmed' ? obs.processName.value : `(${obs.processName.status})`;
+  const pid = obs.ownerProcessId.status === 'confirmed' ? obs.ownerProcessId.value : 0;
+  const isVisible = obs.isVisible.status === 'confirmed' ? obs.isVisible.value : false;
+  const topmost = obs.alwaysOnTop.status === 'confirmed' ? obs.alwaysOnTop.value : false;
+  const affinity = formatAffinity(obs.captureAffinity);
+
+  return {
+    id: obs.windowId,
+    pid,
+    name: procName,
+    title: `${procName} [${obs.windowId}]`,
+    active: false,
+    is_visible: isVisible,
+    topmost,
+    capture_affinity: affinity,
+    affinity_status: obs.captureAffinity.status,
+    allowlisted: obs.processName.status === 'confirmed' && ALLOWLISTED_PROCESSES.has(obs.processName.value.toLowerCase()),
+  };
 }
 
 export class ScannerManager {
@@ -49,17 +213,12 @@ export class ScannerManager {
   private isScanning: boolean = false;
   private sequenceNumber: number = 0;
 
-  constructor(backendUrl: string = 'http://localhost:3000') {
+  constructor(backendUrl: string = 'http://localhost:3000', binaryPathOverride?: string) {
     this.backendUrl = backendUrl;
-    // Look for target/debug/window-scanner.exe or packaged resource
-    const possiblePaths = [
-      path.resolve((process as any).resourcesPath || '', 'bin/window-scanner.exe'),
-      path.resolve(__dirname, '../../../target/debug/window-scanner.exe'),
-      path.resolve(__dirname, '../../target/debug/window-scanner.exe'),
-      path.resolve(process.cwd(), 'target/debug/window-scanner.exe'),
-      path.resolve(process.cwd(), '../../target/debug/window-scanner.exe'),
-    ];
-    this.binaryPath = possiblePaths.find((p) => fs.existsSync(p)) || possiblePaths[0];
+    this.binaryPath =
+      binaryPathOverride ||
+      process.env['WINDOW_SCANNER_PATH'] ||
+      path.join((process as any).resourcesPath || '', 'bin', 'window-scanner.exe');
   }
 
   setSession(sessionId: string, token: string) {
@@ -73,138 +232,75 @@ export class ScannerManager {
     }
   }
 
-  async runSingleScan(): Promise<ScanResult> {
-    // ─── Step 1: ALWAYS run tasklist-based process scanner (primary detection) ───
-    // NOTE: We do NOT early-return from native binary anymore. The Rust binary
-    // was returning ~294 empty {} objects with no names, bypassing keyword detection.
-    let tasklistObservations: WindowObservation[] = [];
-    let nativeObservations: WindowObservation[] = [];
+  /**
+   * Fallback-only PID -> process image name map via `tasklist /fo csv /nh`.
+   * Used exclusively to enrich missing processName entries; never fabricates OS flags.
+   */
+  private async fetchTasklistNameMap(): Promise<Map<number, string>> {
+    const map = new Map<number, string>();
+    if (process.platform !== 'win32') return map;
 
-    if (process.platform === 'win32') {
-      try {
-        const { exec } = await import('node:child_process');
-        const util = await import('node:util');
-        const execAsync = util.promisify(exec);
-        const { stdout } = await execAsync('tasklist /v /fo csv');
-        const lines = stdout.trim().split('\n');
-
-        const suspiciousKeywords = [
-          'interviewcoder', 'cluely', 'cheat', 'copilot', 'teleprompter',
-          'finalround', 'chatgpt', 'pyoverlay', 'stealth', 'phantom', 'ghost',
-          'fixture-app', 'overlay', 'assistant', 'claude', 'gemini',
-          'perplexity', 'gpt', 'openai', 'screenpipe', 'glean', 'glados',
-        ];
-
-        for (let i = 1; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line) continue;
-          const matches = line.match(/(?:^|,)("(?:[^"]|"")*"|[^,]*)/g);
-          if (!matches || matches.length < 9) continue;
-
-          const clean = matches.map((m) =>
-            m.replace(/^,/, '').replace(/^"/, '').replace(/"$/, '').replace(/""/g, '"')
-          );
-          const imageName = (clean[0] || '').toLowerCase();
-          const pid = parseInt(clean[1], 10) || 0;
-          const windowTitle = clean[8] || '';
-
-          const isSuspicious = suspiciousKeywords.some((k) =>
-            imageName.includes(k) || windowTitle.toLowerCase().includes(k)
-          );
-
-          // Always include suspicious apps; also include windowed processes (non N/A title)
-          if (windowTitle === 'N/A' && !isSuspicious) continue;
-
-          tasklistObservations.push({
-            window_id: `win-${pid}`,
-            process_id: pid,
-            process_name: imageName,
-            window_title: windowTitle !== 'N/A' ? windowTitle : imageName,
-            is_active: isSuspicious,
-            is_visible: true,
-            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-            capture_affinity: {
-              status: 'confirmed',
-              value: isSuspicious ? 'exclude' : 'none',
-            },
-            has_topmost: {
-              status: 'confirmed',
-              value: isSuspicious,
-            },
-          });
+    try {
+      const { stdout } = await execAsync('tasklist /fo csv /nh');
+      for (const raw of stdout.trim().split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        const matches = line.match(/(?:^|,)("(?:[^"]|"")*"|[^,]*)/g);
+        if (!matches || matches.length < 2) continue;
+        const imageName = matches[0].replace(/^,?"?|"?$/g, '').toLowerCase();
+        const pid = parseInt(matches[1].replace(/^,?"?|"?$/g, ''), 10);
+        if (imageName && !Number.isNaN(pid) && pid > 0) {
+          map.set(pid, imageName);
         }
-        console.log(
-          `[ScannerManager] Tasklist scan: ${tasklistObservations.length} windowed processes found, ` +
-          `${tasklistObservations.filter((o) => o.capture_affinity.value === 'exclude').length} suspicious`
-        );
-      } catch (err: any) {
-        console.warn('[ScannerManager] Tasklist enumeration warning:', err.message);
       }
+    } catch (err: any) {
+      console.warn('[ScannerManager] Tasklist name fallback warning:', err.message);
+    }
+    return map;
+  }
+
+  async runSingleScan(): Promise<{ scan: ScanResult | null; degradedReason?: string }> {
+    if (!fs.existsSync(this.binaryPath)) {
+      const reason = `Native scanner binary missing at ${this.binaryPath}`;
+      console.error(`[ScannerManager] ${reason}`);
+      return { scan: null, degradedReason: reason };
     }
 
-    // ─── Step 2: Try native Rust scanner for capture-affinity data (supplemental) ───
-    if (fs.existsSync(this.binaryPath)) {
-      try {
-        const { stdout } = await execFileAsync(this.binaryPath, ['--once', '--json']);
-        const parsed = JSON.parse(stdout) as ScanResult;
-        // Only use native results if they have actual process names (non-empty objects)
-        if (parsed.observations && parsed.observations.length > 0) {
-          const richObs = parsed.observations.filter(
-            (o: WindowObservation) => o.process_name && o.process_name.trim().length > 0
-          );
-          if (richObs.length > 0) {
-            nativeObservations = richObs;
-            console.log(`[ScannerManager] Native scanner: ${richObs.length} rich observations`);
-          } else {
-            console.log(
-              `[ScannerManager] Native scanner returned ${parsed.observations.length} empty objects — ` +
-              `ignoring and using tasklist results`
-            );
+    try {
+      const { stdout } = await execFileAsync(this.binaryPath, ['--once', '--json'], {
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout) as ScanResult;
+
+      if (!parsed || typeof parsed.schemaVersion !== 'number' || !Array.isArray(parsed.observations)) {
+        const reason = 'Native scanner returned malformed ScanResult JSON';
+        console.error(`[ScannerManager] ${reason}`);
+        return { scan: null, degradedReason: reason };
+      }
+
+      // Fallback to tasklist ONLY for unresolved processName values
+      const needsNameFallback = parsed.observations.some(
+        (o) => o.processName?.status !== 'confirmed' && o.ownerProcessId?.status === 'confirmed'
+      );
+
+      if (needsNameFallback) {
+        const nameMap = await this.fetchTasklistNameMap();
+        for (const obs of parsed.observations) {
+          if (obs.processName?.status !== 'confirmed' && obs.ownerProcessId?.status === 'confirmed') {
+            const fallbackName = nameMap.get(obs.ownerProcessId.value);
+            if (fallbackName) {
+              obs.processName = { status: 'confirmed', value: fallbackName };
+            }
           }
         }
-      } catch (err: any) {
-        console.warn('[ScannerManager] Native scanner execution warning:', err.message);
       }
-    }
 
-    // ─── Step 3: Merge — tasklist is primary (has names), native is supplemental ───
-    let merged: WindowObservation[] = tasklistObservations;
-    if (merged.length === 0 && nativeObservations.length > 0) {
-      merged = nativeObservations;
+      return { scan: parsed };
+    } catch (err: any) {
+      const reason = `Native scanner execution failed: ${err?.message || String(err)}`;
+      console.error(`[ScannerManager] ${reason}`);
+      return { scan: null, degradedReason: reason };
     }
-
-    // If still empty, use a placeholder so the dashboard knows the agent is alive
-    if (merged.length === 0) {
-      merged = [
-        {
-          window_id: 'win-1',
-          process_id: process.pid,
-          process_name: 'candidate-agent.exe',
-          window_title: 'Interview Integrity Agent',
-          is_active: true,
-          is_visible: true,
-          bounds: { x: 100, y: 100, width: 800, height: 600 },
-          capture_affinity: { status: 'confirmed', value: 'none' },
-          has_topmost: { status: 'confirmed', value: false },
-        },
-      ];
-    }
-
-    return {
-      schema_version: 1,
-      timestamp: new Date().toISOString(),
-      platform: process.platform,
-      scanner_version: '0.1.0-node-agent',
-      capabilities: {
-        can_detect_capture_affinity: true,
-        can_detect_topmost: true,
-        can_read_process_names: true,
-        can_read_window_titles: true,
-        known_limitations: [],
-      },
-      observations: merged,
-      scanner_errors: [],
-    };
   }
 
   async start(
@@ -214,7 +310,6 @@ export class ScannerManager {
     if (this.isScanning) return;
     this.isScanning = true;
 
-    // Announce agent monitoring start to backend
     if (this.sessionId && this.sessionToken) {
       try {
         await fetch(`${this.backendUrl}/api/agent/start`, {
@@ -230,18 +325,22 @@ export class ScannerManager {
       }
     }
 
-    // Scan loop every 3 seconds
     this.intervalTimer = setInterval(async () => {
       try {
-        const scan = await this.runSingleScan();
-        onScan?.(scan);
-        await this.submitScan(scan);
+        const { scan, degradedReason } = await this.runSingleScan();
+        if (scan) {
+          onScan?.(scan);
+          await this.submitScan(scan);
+        } else {
+          const reason = degradedReason || 'Native scanner unavailable';
+          onError?.(new Error(reason));
+          await this.submitDegraded(reason);
+        }
       } catch (err: any) {
         onError?.(err);
       }
     }, 3000);
 
-    // Initial heartbeat immediately, then every 10 seconds
     this.sendHeartbeat().catch(() => {});
     this.heartbeatTimer = setInterval(async () => {
       try {
@@ -260,38 +359,65 @@ export class ScannerManager {
     this.heartbeatTimer = null;
   }
 
-  async submitScan(scan: ScanResult) {
+  async submitDegraded(reason: string) {
     if (!this.sessionToken || !this.sessionId) return;
-
     this.sequenceNumber += 1;
-    const suspiciousObs = scan.observations.filter(
-      (w) => w.capture_affinity?.value === 'exclude' || w.has_topmost?.value === true
-    );
-    const hasSuspicious = suspiciousObs.length > 0;
-    const severity = hasSuspicious ? 'high' : 'info';
-    const eventType = hasSuspicious ? 'suspicious_window_flagged' : 'window_metadata_observed';
 
     const body = {
       sessionId: this.sessionId,
       sessionToken: this.sessionToken,
       events: [
         {
-          eventType,
-          severity,
+          eventType: 'scanner_degraded',
+          severity: 'operational',
           eventPayload: {
-            observation_count: scan.observations.length,
+            reason,
+            binaryPath: this.binaryPath,
+            platform: process.platform,
+            sequence: this.sequenceNumber,
+          },
+          occurredAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    try {
+      await fetch(`${this.backendUrl}/api/agent/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (err: any) {
+      console.warn('[ScannerManager] Submit degraded event error:', err.message);
+    }
+  }
+
+  async submitScan(scan: ScanResult) {
+    if (!this.sessionToken || !this.sessionId) return;
+
+    this.sequenceNumber += 1;
+    const evaluation = evaluateScan(scan);
+    const visibleMapped = scan.observations
+      .filter((o) => o.isVisible.status === 'confirmed' && o.isVisible.value === true)
+      .map(mapObservationForDashboard);
+
+    const body = {
+      sessionId: this.sessionId,
+      sessionToken: this.sessionToken,
+      events: [
+        {
+          eventType: evaluation.eventType,
+          severity: evaluation.severity,
+          eventPayload: {
+            observation_count: visibleMapped.length,
+            total_window_count: scan.observations.length,
             platform: scan.platform,
-            active_window: scan.observations.find((o) => o.is_active)?.window_title || 'Unknown',
-            is_suspicious: hasSuspicious,
-            suspicious_apps: suspiciousObs.map((s) => s.process_name),
-            windows: scan.observations.map((w) => ({
-              id: w.window_id,
-              name: w.process_name,
-              title: w.window_title,
-              active: w.is_active,
-              topmost: w.has_topmost?.value,
-              capture_affinity: w.capture_affinity?.value,
-            })),
+            is_suspicious: evaluation.severity === 'high' || evaluation.severity === 'medium',
+            suspicious_apps:
+              evaluation.flaggedHigh.length > 0 ? evaluation.flaggedHigh : evaluation.flaggedMedium,
+            unverified_count: evaluation.unverifiedCount,
+            scanResult: scan,
+            windows: visibleMapped,
           },
           occurredAt: scan.timestamp || new Date().toISOString(),
         },
@@ -308,7 +434,7 @@ export class ScannerManager {
         console.warn(`[ScannerManager] Submit event status: ${res.status}`);
       }
     } catch (err: any) {
-      console.warn(`[ScannerManager] Submit event network error:`, err.message);
+      console.warn('[ScannerManager] Submit event network error:', err.message);
     }
   }
 
@@ -341,7 +467,7 @@ export class ScannerManager {
           sessionToken: this.sessionToken,
         }),
       });
-    } catch (err) {
+    } catch {
       // Ignore on exit
     }
   }

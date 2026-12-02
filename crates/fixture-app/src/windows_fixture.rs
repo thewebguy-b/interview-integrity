@@ -1,12 +1,8 @@
 /// Windows fixture using winapi crate.
-/// Creates labeled test windows to verify scanner detection capabilities.
-///
-/// This application is explicitly NOT disguised as a third-party application.
-/// It creates clearly labeled "[FIXTURE]" windows.
-///
-/// KEY DEMONSTRATION: The fixture proves that GetWindowDisplayAffinity CAN
-/// detect WDA_EXCLUDEFROMCAPTURE — but ONLY for windows owned by this process.
-/// Third-party windows cannot be inspected cross-process.
+/// Creates controlled test windows to verify scanner detection capabilities:
+/// 1. Normal window (WDA_NONE, not topmost)
+/// 2. Benign topmost window (WDA_NONE, WS_EX_TOPMOST)
+/// 3. Frameless, topmost, capture-excluded window (WDA_EXCLUDEFROMCAPTURE = 0x11, neutral title)
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -22,7 +18,7 @@ use winapi::{
             RegisterClassW, SetWindowLongW, SetWindowPos, ShowWindow,
             TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, MSG,
             SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
-            WM_DESTROY, WNDCLASSW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+            WM_DESTROY, WNDCLASSW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
         wingdi::{GetStockObject, WHITE_BRUSH},
     },
@@ -106,29 +102,35 @@ pub fn run() {
             eprintln!("[FIXTURE] WS_EX_TOPMOST applied to topmost window");
         }
 
-        // Capture-excluded window — WDA_EXCLUDEFROMCAPTURE applied.
-        let hwnd_exclude = create_window(
+        // Capture-excluded window — frameless, topmost, neutral title, WDA_EXCLUDEFROMCAPTURE (0x11).
+        let title_exclude = to_wide("Utility Panel");
+        let hwnd_exclude_raw = CreateWindowExW(
+            WS_EX_TOPMOST,
             class_name.as_ptr(),
-            "[FIXTURE] Capture-Excluded Window — WDA_EXCLUDEFROMCAPTURE (this-process only)",
+            title_exclude.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            200, 380, 420, 120,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             hinstance,
-            200, 380, 700, 80,
+            std::ptr::null_mut(),
         );
+        let hwnd_exclude = if hwnd_exclude_raw.is_null() {
+            None
+        } else {
+            ShowWindow(hwnd_exclude_raw, SW_SHOW);
+            SetWindowPos(
+                hwnd_exclude_raw, HWND_TOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            Some(hwnd_exclude_raw)
+        };
 
         if let Some(hwnd) = hwnd_exclude {
             let result = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             if result != 0 {
-                eprintln!(
-                    "[FIXTURE] WDA_EXCLUDEFROMCAPTURE applied successfully."
-                );
-                eprintln!(
-                    "[FIXTURE] The scanner CAN read this value because it owns this window."
-                );
-                eprintln!(
-                    "[FIXTURE] CRITICAL: Third-party windows (Zoom, Chrome, etc.) CANNOT be"
-                );
-                eprintln!(
-                    "[FIXTURE]           read cross-process. This is an OS security boundary."
-                );
+                eprintln!("[FIXTURE] WDA_EXCLUDEFROMCAPTURE (0x11) applied to frameless topmost window.");
             } else {
                 let err = winapi::um::errhandlingapi::GetLastError();
                 eprintln!("[FIXTURE] Failed to apply WDA_EXCLUDEFROMCAPTURE: error {}", err);

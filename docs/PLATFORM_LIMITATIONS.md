@@ -1,14 +1,16 @@
 # Platform Limitations & OS Security Boundaries
 
-## 1. Windows Display Affinity (`SetWindowDisplayAffinity`)
+## 1. Windows Display Affinity (`GetWindowDisplayAffinity` / `SetWindowDisplayAffinity`)
 
-### The Cross-Process Security Boundary
-`SetWindowDisplayAffinity` is a Win32 API used to prevent window content from being captured in screen shares, recordings, or screenshots (`WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR`).
+### Cross-Process Inspection Behavior
+`SetWindowDisplayAffinity` is a Win32 API used to control whether a window's content appears in screen shares, recordings, or screenshots (`WDA_EXCLUDEFROMCAPTURE` = `0x11` / `WDA_MONITOR` = `0x1`).
 
-While any application can set display affinity on its **own** windows, calling `GetWindowDisplayAffinity` on a window belonging to a **different process** behaves with documented security constraints in Windows 10/11:
-1. `GetWindowDisplayAffinity` queries window properties stored within the Desktop Window Manager (DWM) context.
-2. Cross-process queries against elevated or sandboxed processes (e.g. UAC prompts, security software) fail with `ERROR_ACCESS_DENIED` or return default values unless running with administrative privilege.
-3. The scanner engine handles this boundary explicitly by recording the status as `permission_denied` or `unsupported`, rather than fabricating a false negative (`none`).
+On Windows 10/11, `GetWindowDisplayAffinity` **supports cross-process queries from any process** running at the same or lower integrity/privilege level:
+1. For windows owned by standard user-level processes, `GetWindowDisplayAffinity` returns `TRUE` and reports the actual `WDA_*` value (`WDA_NONE`, `WDA_MONITOR`, or `WDA_EXCLUDEFROMCAPTURE`).
+2. For windows owned by elevated, system, or UIPI-protected processes (e.g., UAC prompts, admin terminals, security software), `GetWindowDisplayAffinity` returns `FALSE`:
+   - `ERROR_ACCESS_DENIED` (`5`) is recorded as `permission_denied`.
+   - Any other `FALSE` return is recorded as `unknown`.
+3. A `FALSE` return is **never** mapped to `none`. When `captureAffinity` is `permission_denied` or `unknown`, the risk engine classifies the observation as `unverified` rather than `clear`.
 
 ---
 
