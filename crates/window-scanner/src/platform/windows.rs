@@ -68,12 +68,20 @@ fn windows_capabilities() -> PlatformCapabilities {
 
 #[cfg(target_os = "windows")]
 fn scan_windows_impl() -> Result<ScanResult> {
+    use winapi::um::winuser::{GetAncestor, GetForegroundWindow, GA_ROOT};
+
     let (observations, errors) = enumerate_windows();
-    let fg_hwnd = unsafe { winapi::um::winuser::GetForegroundWindow() };
-    let foreground_window_id = if fg_hwnd.is_null() {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let root_fg_hwnd = if fg_hwnd.is_null() {
+        fg_hwnd
+    } else {
+        let ancestor = unsafe { GetAncestor(fg_hwnd, GA_ROOT) };
+        if ancestor.is_null() { fg_hwnd } else { ancestor }
+    };
+    let foreground_window_id = if root_fg_hwnd.is_null() {
         None
     } else {
-        Some(format!("hwnd-{:#010x}", fg_hwnd as isize as u64))
+        Some(format!("hwnd-{:#010x}", root_fg_hwnd as isize as u64))
     };
 
     Ok(ScanResult {
@@ -180,11 +188,17 @@ fn observe_window(
 
     let (process_name, executable_path, executable_hash, authenticode_verified) = match exe_path_opt {
         Some(ref path) => {
-            let name = std::path::Path::new(path)
+            let raw_name = std::path::Path::new(path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
+                .unwrap_or("")
+                .trim()
                 .to_lowercase();
+            let proc_obs = if raw_name.is_empty() || raw_name == ".exe" || raw_name == "unknown" {
+                ObservedValue::Unknown
+            } else {
+                ObservedValue::Confirmed(raw_name)
+            };
             if is_visible {
                 let hash = hash_cache
                     .entry(path.clone())
@@ -195,14 +209,14 @@ fn observe_window(
                     .or_insert_with(|| verify_authenticode(path))
                     .clone();
                 (
-                    ObservedValue::Confirmed(name),
+                    proc_obs,
                     Some(ObservedValue::Confirmed(path.clone())),
                     hash,
                     Some(trusted),
                 )
             } else {
                 (
-                    ObservedValue::Confirmed(name),
+                    proc_obs,
                     Some(ObservedValue::Confirmed(path.clone())),
                     ObservedValue::Unknown,
                     None,

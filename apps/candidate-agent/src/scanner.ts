@@ -344,7 +344,7 @@ export class ScannerManager {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private isScanning: boolean = false;
   private sequenceNumber: number = 0;
-  private focusTracker: FocusVelocityTracker = new FocusVelocityTracker();
+  private focusTracker: FocusVelocityTracker = new FocusVelocityTracker(8, 60_000);
 
   constructor(backendUrl: string = 'http://localhost:3000', binaryPathOverride?: string) {
     this.backendUrl = backendUrl;
@@ -536,47 +536,78 @@ export class ScannerManager {
     if (!this.sessionToken || !this.sessionId) return;
 
     this.sequenceNumber += 1;
-    let evaluation = evaluateScan(scan);
+    const evaluation = evaluateScan(scan);
     const focusStats = this.focusTracker.record(scan.foregroundWindowId);
-
-    if (evaluation.severity === 'info' && focusStats.isAnomalous) {
-      evaluation = {
-        ...evaluation,
-        eventType: 'focus_velocity_anomaly',
-        severity: 'medium',
-        focusSwitches60s: focusStats.switchesInWindow,
-      };
-    }
 
     const visibleMapped = scan.observations
       .filter((o) => o.isVisible.status === 'confirmed' && o.isVisible.value === true)
-      .map((o) => mapObservationForDashboard(o, scan.foregroundWindowId));
+      .map((o) => mapObservationForDashboard(o, scan.foregroundWindowId))
+      .sort((a, b) => Number(b.active) - Number(a.active));
 
     const activeWin = visibleMapped.find((w) => w.active);
+    const occurredAt = scan.timestamp || new Date().toISOString();
+
+    const events: Array<{
+      eventType: string;
+      severity: string;
+      eventPayload: Record<string, unknown>;
+      occurredAt: string;
+    }> = [
+      {
+        eventType: evaluation.eventType,
+        severity: evaluation.severity,
+        eventPayload: {
+          observation_count: visibleMapped.length,
+          total_window_count: scan.observations.length,
+          platform: scan.platform,
+          active_window: activeWin?.title || activeWin?.name || 'Desktop',
+          focus_switches_60s: focusStats.switchesInWindow,
+          is_suspicious: evaluation.severity === 'high' || evaluation.severity === 'medium',
+          suspicious_apps:
+            evaluation.flaggedHigh.length > 0 ? evaluation.flaggedHigh : evaluation.flaggedMedium,
+          unverified_count: evaluation.unverifiedCount,
+          scanResult: scan,
+          windows: visibleMapped,
+        },
+        occurredAt,
+      },
+    ];
+
+    // Emit AI tab / keyword matches independently even when a HIGH capture-excluded window is also open
+    if (evaluation.flaggedHigh.length > 0 && evaluation.flaggedMedium.length > 0) {
+      events.push({
+        eventType: 'suspicious_process_keyword_matched',
+        severity: 'medium',
+        eventPayload: {
+          observation_count: visibleMapped.length,
+          platform: scan.platform,
+          active_window: activeWin?.title || activeWin?.name || 'Desktop',
+          is_suspicious: true,
+          suspicious_apps: evaluation.flaggedMedium,
+        },
+        occurredAt,
+      });
+    }
+
+    // Emit focus-switch velocity anomaly independently of other high/medium alerts
+    if (focusStats.isAnomalous) {
+      events.push({
+        eventType: 'focus_velocity_anomaly',
+        severity: 'medium',
+        eventPayload: {
+          platform: scan.platform,
+          active_window: activeWin?.title || activeWin?.name || 'Desktop',
+          focus_switches_60s: focusStats.switchesInWindow,
+          is_suspicious: true,
+        },
+        occurredAt,
+      });
+    }
 
     const body = {
       sessionId: this.sessionId,
       sessionToken: this.sessionToken,
-      events: [
-        {
-          eventType: evaluation.eventType,
-          severity: evaluation.severity,
-          eventPayload: {
-            observation_count: visibleMapped.length,
-            total_window_count: scan.observations.length,
-            platform: scan.platform,
-            active_window: activeWin?.name || 'Desktop',
-            focus_switches_60s: focusStats.switchesInWindow,
-            is_suspicious: evaluation.severity === 'high' || evaluation.severity === 'medium',
-            suspicious_apps:
-              evaluation.flaggedHigh.length > 0 ? evaluation.flaggedHigh : evaluation.flaggedMedium,
-            unverified_count: evaluation.unverifiedCount,
-            scanResult: scan,
-            windows: visibleMapped,
-          },
-          occurredAt: scan.timestamp || new Date().toISOString(),
-        },
-      ],
+      events,
     };
 
     try {

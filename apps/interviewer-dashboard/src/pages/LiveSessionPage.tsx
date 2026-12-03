@@ -74,7 +74,7 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
     );
 
   const rawScanResult = (latestScanEvent?.eventPayload as any)?.scanResult;
-  const currentWindows: any[] =
+  const rawWindows: any[] =
     (latestScanEvent?.eventPayload as any)?.windows ||
     (rawScanResult?.observations || [])
       .filter((o: any) => o.isVisible?.status === 'confirmed' && o.isVisible?.value === true)
@@ -96,6 +96,7 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
             : o.captureAffinity?.status || 'unknown',
         topmost: o.alwaysOnTop?.status === 'confirmed' ? Boolean(o.alwaysOnTop.value) : false,
       }));
+  const currentWindows: any[] = [...rawWindows].sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
 
   // Determine scanner health from latest telemetry event
   const latestTelemetryEvent = [...liveEvents]
@@ -130,7 +131,7 @@ export function LiveSessionPage({ backendUrl = 'https://interview-integrity-back
     if (Array.isArray(payload.suspicious_apps) && payload.suspicious_apps.length > 0) {
       return `Flagged processes: ${payload.suspicious_apps.join(', ')}`;
     }
-    if (typeof payload.focus_switches_60s === 'number' && payload.focus_switches_60s >= 15) {
+    if (typeof payload.focus_switches_60s === 'number' && payload.focus_switches_60s >= 8) {
       return `Rapid focus switching: ${payload.focus_switches_60s} switches in 60s (Active: ${payload.active_window || 'Desktop'})`;
     }
     if (typeof payload.observation_count === 'number') {
